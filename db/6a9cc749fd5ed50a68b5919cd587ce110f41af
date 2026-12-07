@@ -1,0 +1,32 @@
+src/lib.rs
+  s_fe6d9bbff31a00::t_0563c62a2759ee 310-317,335-342,350
+  s_fe6d9bbff31a00::t_2777e609e41a11 351-354
+  s_fe6d9bbff31a00::t_75682078db5142 164-166,175-197,292-299,361,371-378,392,405-406,417-418,421,492,512-513,553-554,618-620,637-638
+  s_fe6d9bbff31a00::t_afa56a72ff57e9 509,550
+  s_fe6d9bbff31a00::t_7c46bfe026ce8e 578-579
+  s_fe6d9bbff31a00::t_8647ab18430e34 645-646,654-660,665-671,676-682,694,748-753,755-757
+  s_fe6d9bbff31a00::t_1e18053eb7fc82 355,771,798,800-801,803,808,810-816,826,850-852,858,861-908,927-932
+  s_fe6d9bbff31a00::t_0a3f9e82f3b97a 251,576,591-601,909-926,933-945
+  s_fe6d9bbff31a00::t_252199e6d0a323 385,394,396-397,399-400,430,432-433,435-443,452,454-455,457-458,522-528,564-570,604,606-607,609,853-857
+  s_fe6d9bbff31a00::t_7bcc41e07b1d16 1059-1067
+  s_fe6d9bbff31a00::t_105bc255924a42 1085
+  s_fe6d9bbff31a00::t_5f822e06e413d1 577,580-590
+README.md
+  s_fe6d9bbff31a00::t_0a3f9e82f3b97a 52
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "db6a9cc749fd5ed50a68b5919cd587ce110f41af",
+  "prompts": {},
+  "sessions": {
+    "s_fe6d9bbff31a00": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "019fe1b0-333d-7883-bcd1-6c5295523bb1",
+        "model": "gpt-5.6-luna"
+      },
+      "human_author": "Einar Nilsen-Nygaard <einarnn@gmail.com>"
+    }
+  }
+}

@@ -49,7 +49,7 @@ The runtime image is `scratch`. It contains the standard public CA bundle for ou
 
 ## Logging
 
-The service logs startup, inbound requests, header filtering counts, pagination mode, upstream page dispatch and status, page item counts, completion, and error-policy decisions. Authentication and token-like headers are redacted from diagnostic logs. Upstream error response headers and payloads can still contain sensitive application data, so keep logs in a trusted destination. Set `RUST_LOG` to control verbosity; `debug` adds per-page diagnostics.
+The service logs startup, inbound requests, header filtering counts, pagination mode, upstream page dispatch and status, page item counts, every pagination stop condition, completion, and error-policy decisions. It does not log request query values, authentication credentials, header values, upstream response bodies, or retrieved records. Sensitive query/header names are redacted as well; only safe metadata such as parameter names, response size, status, content type, and header count is logged. Set `RUST_LOG` to control verbosity; `debug` adds per-page pagination state.
 
 ## Scope and limitations
 

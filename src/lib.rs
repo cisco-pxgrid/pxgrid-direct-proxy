@@ -161,9 +161,9 @@ pub enum ProxyError {
     #[error("invalid configuration: {0}")]
     Config(String),
     #[error("upstream request failed: {0}")]
-    Upstream(String),
-    #[error("upstream returned HTTP {status}: {body}")]
-    UpstreamStatus { status: StatusCode, body: String },
+    Upstream(UpstreamFailure),
+    #[error("upstream returned HTTP {status}")]
+    UpstreamStatus { status: StatusCode },
     #[error("upstream authentication failed with HTTP {status}")]
     Authentication { status: StatusCode },
     #[error("response JSON was invalid: {0}")]
@@ -172,15 +172,35 @@ pub enum ProxyError {
     MissingArray(String),
     #[error("JSON pointer {0:?} was not a string")]
     MissingNext(String),
-    #[error("next-page link points to a different origin: {0}")]
-    UnsafeNextLink(String),
+    #[error("next-page link points to a different origin")]
+    UnsafeNextLink,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum UpstreamFailure {
+    Timeout,
+    Connection,
+    ResponseBody,
+    Request,
+    CallerDisconnected,
+}
+
+impl std::fmt::Display for UpstreamFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Timeout => "timeout",
+            Self::Connection => "connection",
+            Self::ResponseBody => "response body read",
+            Self::Request => "request",
+            Self::CallerDisconnected => "caller disconnected",
+        })
+    }
 }
 
 pub async fn handle(request: Request<Body>, config: Arc<Config>, client: Client) -> Response {
     let request_id = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let client_request = format_client_request(&request);
     let query_parameter_count = request
         .uri()
         .query()
@@ -221,7 +241,6 @@ pub async fn handle(request: Request<Body>, config: Arc<Config>, client: Client)
             &query,
             headers,
             authorization,
-            &client_request,
             tx.clone(),
         )
         .await
@@ -229,7 +248,7 @@ pub async fn handle(request: Request<Body>, config: Arc<Config>, client: Client)
             error!(
                 request_id,
                 error = %error_summary(&error),
-                client_request = %client_request,
+                stop_reason = error_stop_reason(&error),
                 "request failed"
             );
             let _ = tx.send(Err(error)).await;
@@ -268,10 +287,16 @@ async fn stream_request(
     query: &str,
     headers: HeaderMap,
     authorization: HeaderValue,
-    client_request: &str,
     tx: mpsc::Sender<Result<Bytes, ProxyError>>,
 ) -> Result<(), ProxyError> {
-    info!(request_id, mode = pagination_mode(&config.pagination), array_path = %config.response.array_path, error_policy = error_policy_name(&config.response.error_policy), "starting paginated upstream request");
+    info!(
+        request_id,
+        mode = pagination_mode(&config.pagination),
+        array_path = %config.response.array_path,
+        error_policy = error_policy_name(&config.response.error_policy),
+        query_parameter_names = %format_query_parameter_names(query),
+        "starting paginated upstream request"
+    );
     let mut query_pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();
@@ -282,6 +307,14 @@ async fn stream_request(
             start_offset,
             page_size,
         } => {
+            debug!(
+                request_id,
+                offset_parameter,
+                page_size_parameter,
+                start_offset,
+                page_size,
+                "configured offset pagination"
+            );
             set_query(
                 &mut query_pairs,
                 offset_parameter,
@@ -299,6 +332,14 @@ async fn stream_request(
             start_page,
             page_size,
         } => {
+            debug!(
+                request_id,
+                page_parameter,
+                page_size_parameter,
+                start_page,
+                page_size,
+                "configured page pagination"
+            );
             set_query(&mut query_pairs, page_parameter, &start_page.to_string());
             set_query(
                 &mut query_pairs,
@@ -306,12 +347,18 @@ async fn stream_request(
                 &page_size.to_string(),
             );
         }
-        PaginationConfig::NextLink { .. } => {}
+        PaginationConfig::NextLink { next_link_path } => {
+            debug!(
+                request_id,
+                next_link_path, "configured next-link pagination"
+            );
+        }
     }
     let mut next_url: Option<String> = None;
     let mut first = true;
     let mut started = false;
     let mut emitted = false;
+    let mut emitted_count = 0u64;
     let mut suffix = Bytes::new();
     let mut page_number = 0u64;
     loop {
@@ -321,35 +368,42 @@ async fn stream_request(
         } else {
             build_url(&config.target.base_url, path, &query_pairs)?
         };
-        info!(request_id, page_number, target_path = %path, query_parameter_count = query_pairs.len(), "dispatching upstream page request");
+        let target_url = Url::parse(&url).map_err(|error| ProxyError::Config(error.to_string()))?;
+        info!(
+            request_id,
+            page_number,
+            target_path = %target_url.path(),
+            query_parameter_names = %format_query_parameter_names_from_pairs(&query_pairs),
+            "dispatching upstream page request"
+        );
         let mut request = client
             .get(&url)
             .header(http::header::AUTHORIZATION, authorization.clone());
         for (name, value) in &headers {
             request = request.header(name, value);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ProxyError::Upstream(e.to_string()))?;
+        let response = request.send().await.map_err(classify_request_error)?;
         let status = response.status();
         let upstream_headers = response.headers().clone();
         debug!(request_id, page_number, status = %status, "received upstream HTTP response");
         let body = response
             .text()
             .await
-            .map_err(|e| ProxyError::Upstream(e.to_string()))?;
+            .map_err(classify_response_body_error)?;
         if !status.is_success() {
-            log_upstream_response_diagnostics(
+            log_upstream_failure(
                 request_id,
-                client_request,
+                page_number,
+                status,
                 &upstream_headers,
-                &body,
-                "upstream returned an unsuccessful HTTP status",
+                body.len(),
+                "unsuccessful HTTP status",
             );
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                 error!(request_id, page_number, status = %status, "upstream rejected client credentials");
                 return handle_error(
+                    request_id,
+                    page_number,
                     config,
                     tx,
                     ProxyError::Authentication { status },
@@ -360,9 +414,11 @@ async fn stream_request(
             }
             warn!(request_id, page_number, status = %status, "upstream returned an error response");
             return handle_error(
+                request_id,
+                page_number,
                 config,
                 tx,
-                ProxyError::UpstreamStatus { status, body },
+                ProxyError::UpstreamStatus { status },
                 started,
                 suffix.clone(),
             )
@@ -371,12 +427,20 @@ async fn stream_request(
         let document: Value = match serde_json::from_str(&body) {
             Ok(document) => document,
             Err(error) => {
-                log_upstream_response_diagnostics(
+                log_upstream_failure(
                     request_id,
-                    client_request,
+                    page_number,
+                    status,
                     &upstream_headers,
-                    &body,
-                    "upstream payload could not be parsed as JSON",
+                    body.len(),
+                    "invalid JSON response",
+                );
+                error!(
+                    request_id,
+                    page_number,
+                    line = error.line(),
+                    column = error.column(),
+                    "upstream JSON parsing failed"
                 );
                 return Err(ProxyError::Json(error));
             }
@@ -385,12 +449,13 @@ async fn stream_request(
             .pointer(&config.response.array_path)
             .and_then(Value::as_array)
             .ok_or_else(|| {
-                log_upstream_response_diagnostics(
+                log_upstream_failure(
                     request_id,
-                    client_request,
+                    page_number,
+                    status,
                     &upstream_headers,
-                    &body,
-                    "configured response array was missing or not an array",
+                    body.len(),
+                    "configured response array missing or not an array",
                 );
                 ProxyError::MissingArray(config.response.array_path.clone())
             })?;
@@ -424,6 +489,7 @@ async fn stream_request(
                 emitted = true;
             }
         }
+        emitted_count += items.len() as u64;
         match &config.pagination {
             PaginationConfig::Offset {
                 offset_parameter,
@@ -440,9 +506,11 @@ async fn stream_request(
                     info!(
                         request_id,
                         page_number,
+                        offset = current,
                         item_count = items.len(),
                         page_size,
-                        "offset pagination complete: short page"
+                        stop_reason = "short_page",
+                        "pagination stopped"
                     );
                     break;
                 }
@@ -450,6 +518,13 @@ async fn stream_request(
                     &mut query_pairs,
                     offset_parameter,
                     &(current + *page_size).to_string(),
+                );
+                debug!(
+                    request_id,
+                    page_number,
+                    next_offset = current + *page_size,
+                    page_size,
+                    "offset pagination scheduled next page"
                 );
                 set_query(
                     &mut query_pairs,
@@ -472,9 +547,11 @@ async fn stream_request(
                     info!(
                         request_id,
                         page_number,
+                        page = current,
                         item_count = items.len(),
                         page_size,
-                        "page pagination complete: short page"
+                        stop_reason = "short_page",
+                        "pagination stopped"
                     );
                     break;
                 }
@@ -484,19 +561,52 @@ async fn stream_request(
                     page_size_parameter,
                     &page_size.to_string(),
                 );
+                debug!(
+                    request_id,
+                    page_number,
+                    next_page = current + 1,
+                    page_size,
+                    "page pagination scheduled next page"
+                );
             }
             PaginationConfig::NextLink { next_link_path } => {
                 next_url = match document.pointer(next_link_path) {
                     None | Some(Value::Null) => None,
                     Some(Value::String(value)) => {
-                        Some(validated_next_url(&config.target.base_url, value)?)
+                        match validated_next_url(&config.target.base_url, value) {
+                            Ok(url) => {
+                                let next_target = Url::parse(&url)
+                                    .map_err(|error| ProxyError::Config(error.to_string()))?;
+                                debug!(
+                                    request_id,
+                                    page_number,
+                                    next_path = %next_target.path(),
+                                    next_query_parameter_names = %format_query_parameter_names(
+                                        next_target.query().unwrap_or("")
+                                    ),
+                                    "next-link pagination scheduled next page"
+                                );
+                                Some(url)
+                            }
+                            Err(error) => {
+                                error!(
+                                    request_id,
+                                    page_number,
+                                    stop_reason = "unsafe_next_link",
+                                    error = %error_summary(&error),
+                                    "pagination stopped"
+                                );
+                                return Err(error);
+                            }
+                        }
                     }
                     _ => {
-                        log_upstream_response_diagnostics(
+                        log_upstream_failure(
                             request_id,
-                            client_request,
+                            page_number,
+                            status,
                             &upstream_headers,
-                            &body,
+                            body.len(),
                             "configured next-page link was not a string",
                         );
                         return Err(ProxyError::MissingNext(next_link_path.clone()));
@@ -505,7 +615,9 @@ async fn stream_request(
                 if next_url.is_none() {
                     info!(
                         request_id,
-                        page_number, "next-link pagination complete: no next link"
+                        page_number,
+                        stop_reason = "no_next_link",
+                        "pagination stopped"
                     );
                     break;
                 }
@@ -522,13 +634,16 @@ async fn stream_request(
     info!(
         request_id,
         pages = page_number,
-        items_emitted = emitted,
+        items_emitted = emitted_count,
+        completion_reason = "pagination_exhausted",
         "streamed consolidated JSON response"
     );
     Ok(())
 }
 
 async fn handle_error(
+    request_id: u64,
+    page_number: u64,
     config: &Config,
     tx: mpsc::Sender<Result<Bytes, ProxyError>>,
     error: ProxyError,
@@ -536,17 +651,35 @@ async fn handle_error(
     suffix: Bytes,
 ) -> Result<(), ProxyError> {
     if matches!(&error, ProxyError::Authentication { .. }) {
-        error!(error = %error_summary(&error), "propagating authentication failure to client");
+        error!(
+            request_id,
+            page_number,
+            stop_reason = "authentication_failure",
+            error = %error_summary(&error),
+            "pagination stopped"
+        );
         return Err(error);
     }
     match config.response.error_policy {
         ErrorPolicy::Complete if emitted => {
-            warn!(error = %error_summary(&error), "completing partial response after upstream error");
+            warn!(
+                request_id,
+                page_number,
+                stop_reason = "upstream_error_completed_partial",
+                error = %error_summary(&error),
+                "pagination stopped with a completed partial response"
+            );
             send(&tx, suffix).await?;
             Ok(())
         }
         _ => {
-            error!(error = %error_summary(&error), "terminating response after upstream error");
+            error!(
+                request_id,
+                page_number,
+                stop_reason = "upstream_error_terminated",
+                error = %error_summary(&error),
+                "pagination stopped with an error"
+            );
             Err(error)
         }
     }
@@ -558,7 +691,7 @@ async fn send(
 ) -> Result<(), ProxyError> {
     tx.send(Ok(bytes))
         .await
-        .map_err(|_| ProxyError::Upstream("caller disconnected".into()))
+        .map_err(|_| ProxyError::Upstream(UpstreamFailure::CallerDisconnected))
 }
 
 fn build_url(base: &str, path: &str, pairs: &[(String, String)]) -> Result<String, ProxyError> {
@@ -612,7 +745,16 @@ fn is_sensitive_header(name: &http::HeaderName) -> bool {
     let lower = name.as_str().to_ascii_lowercase();
     lower == "authorization"
         || lower == "proxy-authorization"
+        || lower == "cookie"
+        || lower == "set-cookie"
+        || lower == "x-api-key"
+        || lower == "api-key"
+        || lower == "x-secret"
+        || lower == "x-signature"
         || lower.contains("auth")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("secret")
         || lower.contains("token")
         || lower.contains("credential")
 }
@@ -626,7 +768,7 @@ fn validated_next_url(base: &str, next: &str) -> Result<String, ProxyError> {
         || next.host_str() != base.host_str()
         || next.port_or_known_default() != base.port_or_known_default()
     {
-        return Err(ProxyError::UnsafeNextLink(next.to_string()));
+        return Err(ProxyError::UnsafeNextLink);
     }
     Ok(next.to_string())
 }
@@ -653,69 +795,25 @@ fn plain_error(status: StatusCode, message: &str) -> Response {
         .unwrap()
 }
 
-fn format_client_request(request: &Request<Body>) -> String {
-    format!(
-        "{} {}\n{}\nbody: <none; GET requests only>",
-        request.method(),
-        request.uri(),
-        format_headers(request.headers()),
-    )
-}
-
-fn format_headers(headers: &HeaderMap) -> String {
-    if headers.is_empty() {
-        return "headers: <none>".into();
-    }
-    let mut output = String::from("headers:");
-    for (name, value) in headers {
-        output.push_str("\n");
-        output.push_str(name.as_str());
-        output.push_str(": ");
-        if is_sensitive_header(name) {
-            output.push_str("<redacted>");
-        } else {
-            output.push_str(value.to_str().unwrap_or("<non-UTF-8 header value>"));
-        }
-    }
-    output
-}
-
-fn format_payload(payload: &str) -> String {
-    if payload.is_empty() {
-        return "<empty>".into();
-    }
-    let mut output = String::with_capacity(payload.len() + payload.len() / 60);
-    let mut line_width = 0;
-    for character in payload.chars() {
-        if character == '\n' {
-            output.push(character);
-            line_width = 0;
-            continue;
-        }
-        if line_width == 60 {
-            output.push('\n');
-            line_width = 0;
-        }
-        output.push(character);
-        line_width += 1;
-    }
-    output
-}
-
-fn log_upstream_response_diagnostics(
+fn log_upstream_failure(
     request_id: u64,
-    client_request: &str,
+    page_number: u64,
+    status: StatusCode,
     upstream_headers: &HeaderMap,
-    upstream_payload: &str,
+    response_bytes: usize,
     reason: &str,
 ) {
     error!(
         request_id,
+        page_number,
         reason,
-        client_request = %client_request,
-        upstream_response_headers = %format_headers(upstream_headers),
-        upstream_payload = %format_payload(upstream_payload),
-        "upstream response diagnostics"
+        status = %status,
+        response_bytes,
+        response_header_count = upstream_headers.len(),
+        content_type = ?upstream_headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        "upstream response failed validation"
     );
 }
 
@@ -725,7 +823,7 @@ fn error_response(error: &ProxyError) -> Response {
         ProxyError::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_GATEWAY,
     };
-    plain_error(status, &error_summary(error))
+    plain_error(status, client_error_message(error))
 }
 
 fn pagination_mode(pagination: &PaginationConfig) -> &'static str {
@@ -749,12 +847,102 @@ fn error_summary(error: &ProxyError) -> String {
         ProxyError::Authentication { status } => {
             format!("upstream authentication failed with HTTP status {status}")
         }
-        ProxyError::Config(message) => format!("configuration error: {message}"),
-        ProxyError::Upstream(_) => "upstream transport error".into(),
-        ProxyError::Json(_) => "invalid upstream JSON".into(),
+        ProxyError::Config(_) => "configuration error".into(),
+        ProxyError::Upstream(kind) => format!("upstream transport failure: {kind}"),
+        ProxyError::Json(error) => {
+            format!(
+                "invalid upstream JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            )
+        }
         ProxyError::MissingArray(path) => format!("missing array at JSON pointer {path:?}"),
         ProxyError::MissingNext(path) => format!("invalid next link at JSON pointer {path:?}"),
-        ProxyError::UnsafeNextLink(url) => format!("unsafe next-page link {url:?}"),
+        ProxyError::UnsafeNextLink => "unsafe next-page link".into(),
+    }
+}
+
+fn client_error_message(error: &ProxyError) -> &'static str {
+    match error {
+        ProxyError::Authentication { .. } => "upstream authentication failed",
+        ProxyError::Config(_) => "proxy configuration error",
+        ProxyError::UpstreamStatus { .. } => "upstream request failed",
+        ProxyError::Upstream(_) => "upstream request failed",
+        ProxyError::Json(_)
+        | ProxyError::MissingArray(_)
+        | ProxyError::MissingNext(_)
+        | ProxyError::UnsafeNextLink => "upstream response was invalid",
+    }
+}
+
+fn classify_request_error(error: reqwest::Error) -> ProxyError {
+    let kind = if error.is_timeout() {
+        UpstreamFailure::Timeout
+    } else if error.is_connect() {
+        UpstreamFailure::Connection
+    } else {
+        UpstreamFailure::Request
+    };
+    ProxyError::Upstream(kind)
+}
+
+fn classify_response_body_error(error: reqwest::Error) -> ProxyError {
+    let kind = if error.is_timeout() {
+        UpstreamFailure::Timeout
+    } else {
+        UpstreamFailure::ResponseBody
+    };
+    ProxyError::Upstream(kind)
+}
+
+fn format_query_parameter_names(query: &str) -> String {
+    let pairs = url::form_urlencoded::parse(query.as_bytes());
+    let names = pairs.map(|(name, _)| name.into_owned()).collect::<Vec<_>>();
+    format_query_parameter_names_from_names(names)
+}
+
+fn format_query_parameter_names_from_pairs(pairs: &[(String, String)]) -> String {
+    format_query_parameter_names_from_names(pairs.iter().map(|(name, _)| name.clone()).collect())
+}
+
+fn format_query_parameter_names_from_names(mut names: Vec<String>) -> String {
+    names = names
+        .into_iter()
+        .map(|name| {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("auth")
+                || lower.contains("credential")
+                || lower.contains("password")
+                || lower.contains("secret")
+                || lower.contains("token")
+                || lower.contains("api_key")
+                || lower.contains("apikey")
+            {
+                "<redacted>".into()
+            } else {
+                name
+            }
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        "<none>".into()
+    } else {
+        names.join(",")
+    }
+}
+
+fn error_stop_reason(error: &ProxyError) -> &'static str {
+    match error {
+        ProxyError::Authentication { .. } => "authentication_failure",
+        ProxyError::UpstreamStatus { .. } => "upstream_http_error",
+        ProxyError::Upstream(_) => "upstream_transport_failure",
+        ProxyError::Json(_) => "invalid_json",
+        ProxyError::MissingArray(_) => "missing_array",
+        ProxyError::MissingNext(_) => "invalid_next_link",
+        ProxyError::UnsafeNextLink => "unsafe_next_link",
+        ProxyError::Config(_) => "configuration_error",
     }
 }
 
@@ -868,9 +1056,15 @@ mod tests {
         headers.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
         let authorization = basic_authorization(&headers).unwrap();
         assert_eq!(authorization, "Basic dXNlcjpwYXNz");
-        let formatted = format_headers(&headers);
-        assert!(formatted.contains("authorization: <redacted>"));
-        assert!(!formatted.contains("dXNlcjpwYXNz"));
+        assert!(is_sensitive_header(&http::HeaderName::from_static(
+            "authorization"
+        )));
+        assert!(is_sensitive_header(&http::HeaderName::from_static(
+            "cookie"
+        )));
+        assert!(is_sensitive_header(&http::HeaderName::from_static(
+            "x-api-key"
+        )));
     }
 
     #[test]
@@ -888,14 +1082,8 @@ mod tests {
         );
         assert!(matches!(
             validated_next_url("https://example.test/api", "https://other.test/next"),
-            Err(ProxyError::UnsafeNextLink(_))
+            Err(ProxyError::UnsafeNextLink)
         ));
-    }
-
-    #[test]
-    fn wraps_upstream_payload_at_sixty_characters() {
-        let payload = "a".repeat(61);
-        assert_eq!(format_payload(&payload), format!("{}\na", "a".repeat(60)));
     }
 
     #[tokio::test]
